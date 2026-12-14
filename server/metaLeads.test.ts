@@ -1,6 +1,6 @@
 import { createHmac } from "node:crypto";
-import { describe, expect, it } from "vitest";
-import { buildMetaLeadOAuthUrl, callbackUrl, getLeadContact, saveMetaAppCredentials, verifyMetaWebhookSignature } from "./metaLeads";
+import { describe, expect, it, vi } from "vitest";
+import { buildMetaLeadOAuthUrl, callbackUrl, getLeadContact, listGraphPages, mergeMetaPages, saveMetaAppCredentials, verifyMetaWebhookSignature } from "./metaLeads";
 
 describe("Meta Leads Ads integration", () => {
   it("builds the server-side OAuth URL with least required lead scopes and CSRF state", () => {
@@ -12,6 +12,26 @@ describe("Meta Leads Ads integration", () => {
     expect(result.searchParams.get("state")).toBe("random-state");
     expect(result.searchParams.get("scope")?.split(",")).toContain("leads_retrieval");
     expect(result.searchParams.get("scope")?.split(",")).toContain("pages_manage_metadata");
+  });
+
+  it("uses config_id in Login for Business without a conflicting scope list", () => {
+    const result = new URL(buildMetaLeadOAuthUrl("app-123", "https://crm.example/api/meta-leads/oauth/callback", "random-state", "business-config"));
+    expect(result.searchParams.get("config_id")).toBe("business-config");
+    expect(result.searchParams.get("scope")).toBeNull();
+    expect(result.searchParams.get("override_default_response_type")).toBe("true");
+  });
+
+  it("paginates Graph API and merges duplicate Pages while keeping a usable page token", () => {
+    const fetchMock = vi.spyOn(globalThis, "fetch").mockImplementation(async input => {
+      const url = String(input);
+      if (url.includes("after=cursor-1")) return new Response(JSON.stringify({ data: [{ id: "p2", name: "Página 2", access_token: "page-token" }] }), { status: 200 });
+      return new Response(JSON.stringify({ data: [{ id: "p1", name: "Página 1" }], paging: { next: "https://graph.facebook.com/v26.0/me/accounts?after=cursor-1" } }), { status: 200 });
+    });
+    return listGraphPages<{ id: string }>("me/accounts", { limit: "1" }, "test-token").then(pages => {
+      expect(pages.map(page => page.id)).toEqual(["p1", "p2"]);
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      expect(mergeMetaPages([{ id: "p1", name: "Página 1", tasks: ["LEADS_RETRIEVAL"] }], [{ id: "p1", access_token: "secret", permitted_tasks: ["MANAGE"] }])).toEqual([{ id: "p1", name: "Página 1", access_token: "secret", tasks: ["LEADS_RETRIEVAL", "MANAGE"] }]);
+    }).finally(() => fetchMock.mockRestore());
   });
 
   it("normalizes Meta field_data into contact details and retains custom answers", () => {

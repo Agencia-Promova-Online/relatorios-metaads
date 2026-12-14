@@ -33,6 +33,7 @@ async function findAvailablePort(startPort: number = 3000): Promise<number> {
 async function startServer() {
   const app = express();
   const server = createServer(app);
+  app.get("/_app/health", (_req, res) => res.status(200).json({ ok: true }));
   // Configure body parser with larger size limit for file uploads
   app.use(express.json({ limit: "50mb", verify: (req, _res, buffer) => {
     if (req.url?.startsWith("/api/webhooks/meta-leads")) {

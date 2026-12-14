@@ -1,10 +1,12 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, } from "vitest";
 import { ENV } from "./_core/env";
 import { getStoredMetaAccessToken } from "./metaSettings";
 import { getDashboard, listAccounts } from "./metaAds";
 
-describe("Meta Graph API credentials", () => {
-  it("authenticates against the lightweight /me endpoint without exposing the token", async () => {
+const liveMetaTest = process.env.RUN_META_LIVE_TESTS === "1" ? it : it.skip;
+
+describe("Meta Graph API credentials (opt-in; requires valid Meta token and isolated DB)", () => {
+  liveMetaTest("authenticates against the lightweight /me endpoint without exposing the token", async () => {
     const accessToken = await getStoredMetaAccessToken();
     expect(accessToken).toBeTruthy();
     const version = ENV.metaGraphApiVersion || "v26.0";
@@ -17,7 +19,7 @@ describe("Meta Graph API credentials", () => {
     expect(body.id).toBeTruthy();
   }, 15000);
 
-  it("discovers ad accounts and returns a live dashboard snapshot", async () => {
+  liveMetaTest("discovers ad accounts and returns a live dashboard snapshot", async () => {
     const accounts = await listAccounts();
     expect(accounts.length).toBeGreaterThan(0);
     expect(accounts[0]?.source).toBe("meta_graph_api");
