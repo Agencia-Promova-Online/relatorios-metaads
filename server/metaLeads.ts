@@ -1,7 +1,7 @@
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { and, count, desc, eq } from "drizzle-orm";
+import { and, asc, count, desc, eq, inArray, isNull, lte, sql } from "drizzle-orm";
 import type { Express, Request, Response } from "express";
-import { metaApiSettings, metaLeadAccounts, metaLeadEvents, metaLeadFieldMappings, metaLeadForms, metaLeadPages, metaLeadSettings, metaLeadStates, metaLeads, metaLeadCustomFields } from "../drizzle/schema";
+import { metaApiSettings, metaLeadAccounts, metaLeadEvents, metaLeadFieldMappings, metaLeadForms, metaLeadPages, metaLeadSettings, metaLeadStates, metaLeads, metaLeadCustomFields, metaLeadWebhookJobs } from "../drizzle/schema";
 import { getDb } from "./db";
 import { ENV } from "./_core/env";
 
@@ -15,7 +15,7 @@ type MetaLeadForm = { id: string; name?: string; status?: string; questions?: Ar
 
 const API_VERSION = ENV.metaGraphApiVersion || "v26.0";
 const cipherAlgorithm = "aes-256-gcm";
-const oauthScopes = ["leads_retrieval", "pages_show_list", "pages_read_engagement", "pages_manage_metadata", "pages_manage_ads", "ads_management", "business_management"];
+const oauthScopes = ["leads_retrieval", "pages_show_list", "pages_read_engagement", "pages_manage_metadata", "ads_read", "business_management"];
 const MAX_GRAPH_PAGES = 1000;
 
 function encryptionKey() {
@@ -121,36 +121,62 @@ export function getLeadContact(fieldData: MetaField[] | Record<string, unknown>)
   };
 }
 
+export function leadContactKey(fieldData: MetaField[] | Record<string, unknown>) {
+  const email = getLeadContact(fieldData).email.trim().toLocaleLowerCase("en-US");
+  if (!email || !ENV.cookieSecret) return null;
+  return createHmac("sha256", ENV.cookieSecret).update(email).digest("hex");
+}
+
 function graphUrl(path: string) {
   return new URL(`https://graph.facebook.com/${API_VERSION}/${path.replace(/^\/+/, "")}`);
 }
 
-async function graphGet<T>(path: string, params: Record<string, string>, token: string): Promise<T> {
+async function graphGet<T>(path: string, params: Record<string, string>, token: string, appSecret?: string): Promise<T> {
   const url = graphUrl(path);
   for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
   url.searchParams.set("access_token", token);
+  if (appSecret) url.searchParams.set("appsecret_proof", appSecretProof(token, appSecret));
   const response = await fetch(url, { headers: { accept: "application/json" }, signal: AbortSignal.timeout(20_000) });
   const payload = await response.json() as T & { error?: { message?: string; code?: number } };
   if (!response.ok || payload.error) throw new Error(payload.error?.message ?? `A Meta respondeu com HTTP ${response.status}.`);
   return payload;
 }
 
-async function graphWrite(path: string, params: Record<string, string>, token: string, method = "POST") {
+export async function inspectMetaToken(accessToken: string, appId: string, appSecret: string) {
+  const appAccessToken = `${appId}|${appSecret}`;
+  const result = await graphGet<{ data?: { app_id?: string; is_valid?: boolean; expires_at?: number; data_access_expires_at?: number; scopes?: string[]; granular_scopes?: Array<{ scope?: string; target_ids?: string[] }> } }>(
+    "debug_token",
+    { input_token: accessToken },
+    appAccessToken,
+    appSecret,
+  );
+  const data = result.data;
+  if (!data || data.is_valid !== true) throw new Error("A Meta informou que o token de acesso não é válido ou expirou. Reconecte a Página e confira a configuração do Login for Business.");
+  if (data.app_id && data.app_id !== appId) throw new Error("O token foi emitido para outro App ID. Confira as credenciais e o config_id usados no Meta Developers.");
+  const scopes = data.scopes ?? [];
+  if (!scopes.includes("leads_retrieval")) throw new Error("A autorização não concedeu leads_retrieval. Habilite essa permissão na configuração de Login for Business do Meta Developers e conecte novamente.");
+  const expectedScopes = ["business_management", "ads_read", "pages_show_list", "pages_manage_metadata", "pages_read_engagement"];
+  return { scopes, missingScopes: expectedScopes.filter(scope => !scopes.includes(scope)) };
+}
+
+async function graphWrite(path: string, params: Record<string, string>, token: string, method = "POST", appSecret?: string) {
   const url = graphUrl(path);
   for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
   url.searchParams.set("access_token", token);
+  if (appSecret) url.searchParams.set("appsecret_proof", appSecretProof(token, appSecret));
   const response = await fetch(url, { method, headers: { accept: "application/json" }, signal: AbortSignal.timeout(20_000) });
   const payload = await response.json() as { success?: boolean; error?: { message?: string } };
   if (!response.ok || payload.error) throw new Error(payload.error?.message ?? `A Meta respondeu com HTTP ${response.status}.`);
   return payload;
 }
 
-export async function listGraphPages<T>(path: string, params: Record<string, string>, token: string) {
+export async function listGraphPages<T>(path: string, params: Record<string, string>, token: string, appSecret?: string) {
   const records: T[] = [];
   const visited = new Set<string>();
   let currentUrl: URL | null = graphUrl(path);
   for (const [key, value] of Object.entries(params)) currentUrl.searchParams.set(key, value);
   currentUrl.searchParams.set("access_token", token);
+  if (appSecret) currentUrl.searchParams.set("appsecret_proof", appSecretProof(token, appSecret));
 
   for (let pageNumber = 0; currentUrl; pageNumber += 1) {
     if (pageNumber >= MAX_GRAPH_PAGES) throw new Error(`A paginação da Meta excedeu o limite de segurança de ${MAX_GRAPH_PAGES} páginas.`);
@@ -176,6 +202,7 @@ export async function listGraphPages<T>(path: string, params: Record<string, str
       currentUrl = new URL(next, currentUrl);
       if (currentUrl.protocol !== "https:" || currentUrl.hostname !== "graph.facebook.com") throw new Error("A Meta retornou um cursor de paginação fora da Graph API.");
       if (!currentUrl.searchParams.has("access_token")) currentUrl.searchParams.set("access_token", token);
+      if (appSecret) currentUrl.searchParams.set("appsecret_proof", appSecretProof(token, appSecret));
     }
   }
   return records;
@@ -266,25 +293,28 @@ function mergeMetaAdAccounts(...lists: MetaAdAccount[][]): MetaAdAccount[] {
   return Array.from(merged.values());
 }
 
-async function discoverBusinessAssets(userToken: string) {
+export async function discoverBusinessAssets(userToken: string, appSecret: string) {
+  const warnings: string[] = [];
+  const safeList = async <T,>(label: string, request: Promise<T[]>): Promise<T[]> => {
+    try { return await request; }
+    catch (error) {
+      if (warnings.length < 6) warnings.push(`${label}: ${safeError(error)}`);
+      return [];
+    }
+  };
   const [userAccounts, userPages] = await Promise.all([
-    listGraphPages<MetaAdAccount>("me/adaccounts", { fields: "id,name,account_status,currency", limit: "100" }, userToken),
-    listGraphPages<MetaPage>("me/accounts", { fields: "id,name,access_token,tasks", limit: "100" }, userToken),
+    safeList("me/adaccounts", listGraphPages<MetaAdAccount>("me/adaccounts", { fields: "id,name,account_status,currency", limit: "100" }, userToken, appSecret)),
+    safeList("me/accounts", listGraphPages<MetaPage>("me/accounts", { fields: "id,name,access_token,tasks", limit: "100" }, userToken, appSecret)),
   ]);
-  let businesses: MetaBusiness[] = [];
-  try {
-    businesses = await listGraphPages<MetaBusiness>("me/businesses", { fields: "id,name", limit: "100" }, userToken);
-  } catch {
-    // Some Login for Business token configurations expose selected assets directly but do not expose this user edge.
-    console.warn("[Meta Leads] Não foi possível enumerar portfólios via me/businesses; mantendo ativos retornados diretamente.");
-  }
+  const businesses = await safeList("me/businesses", listGraphPages<MetaBusiness>("me/businesses", { fields: "id,name", limit: "100" }, userToken, appSecret));
 
   const portfolioAssets = await mapWithConcurrency(businesses, 4, async business => {
+    const label = business.name || business.id;
     const [ownedPages, clientPages, ownedAccounts, clientAccounts] = await Promise.all([
-      listGraphPages<MetaPage>(`${encodeURIComponent(business.id)}/owned_pages`, { fields: "id,name,access_token,tasks", limit: "100" }, userToken).catch(() => []),
-      listGraphPages<MetaPage>(`${encodeURIComponent(business.id)}/client_pages`, { fields: "id,name,access_token,tasks", limit: "100" }, userToken).catch(() => []),
-      listGraphPages<MetaAdAccount>(`${encodeURIComponent(business.id)}/owned_ad_accounts`, { fields: "id,name,account_status,currency", limit: "100" }, userToken).catch(() => []),
-      listGraphPages<MetaAdAccount>(`${encodeURIComponent(business.id)}/client_ad_accounts`, { fields: "id,name,account_status,currency", limit: "100" }, userToken).catch(() => []),
+      safeList(`${label}/owned_pages`, listGraphPages<MetaPage>(`${encodeURIComponent(business.id)}/owned_pages`, { fields: "id,name,access_token,tasks", limit: "100" }, userToken, appSecret)),
+      safeList(`${label}/client_pages`, listGraphPages<MetaPage>(`${encodeURIComponent(business.id)}/client_pages`, { fields: "id,name,access_token,tasks", limit: "100" }, userToken, appSecret)),
+      safeList(`${label}/owned_ad_accounts`, listGraphPages<MetaAdAccount>(`${encodeURIComponent(business.id)}/owned_ad_accounts`, { fields: "id,name,account_status,currency", limit: "100" }, userToken, appSecret)),
+      safeList(`${label}/client_ad_accounts`, listGraphPages<MetaAdAccount>(`${encodeURIComponent(business.id)}/client_ad_accounts`, { fields: "id,name,account_status,currency", limit: "100" }, userToken, appSecret)),
     ]);
     return { pages: [...ownedPages, ...clientPages], accounts: [...ownedAccounts, ...clientAccounts] };
   });
@@ -293,20 +323,21 @@ async function discoverBusinessAssets(userToken: string) {
   const hydratedPages = await mapWithConcurrency(pages, 5, async page => {
     if (page.access_token) return page;
     try {
-      const detail = await graphGet<MetaPage>(encodeURIComponent(page.id), { fields: "id,name,access_token,tasks" }, userToken);
+      const detail = await graphGet<MetaPage>(encodeURIComponent(page.id), { fields: "id,name,access_token,tasks" }, userToken, appSecret);
       return mergeMetaPages([page], [detail])[0]!;
     } catch {
       return page;
     }
   });
-  return { accounts, pages: hydratedPages };
+  return { accounts, pages: hydratedPages, warnings };
 }
 
-async function persistConnections(ownerOpenId: string, userToken: string) {
+export async function persistConnections(ownerOpenId: string, userToken: string) {
   const db = await getDb();
   if (!db) throw new Error("Banco de dados indisponível.");
   const { appSecret } = await getAppCredentials();
-  const { accounts, pages } = await discoverBusinessAssets(userToken);
+  const { accounts, pages, warnings: discoveryWarnings } = await discoverBusinessAssets(userToken, appSecret);
+  const warnings = [...discoveryWarnings];
 
   // Save the entire discovered asset set before slower per-Page API calls so one timeout cannot leave only the first Pages stored.
   const accountSaved = await mapWithConcurrency(accounts, 8, async account => {
@@ -339,7 +370,7 @@ async function persistConnections(ownerOpenId: string, userToken: string) {
     let webhookSubscribed = false;
     let pageError: string | null = page.access_token ? null : "Token específico da Página não retornado; confirmando acesso via token empresarial.";
     try {
-      await graphWrite(`${encodeURIComponent(page.id)}/subscribed_apps`, { subscribed_fields: "leadgen", appsecret_proof: appSecretProof(accessToken, appSecret) }, accessToken);
+      await graphWrite(`${encodeURIComponent(page.id)}/subscribed_apps`, { subscribed_fields: "leadgen" }, accessToken, "POST", appSecret);
       await db.update(metaLeadPages).set({ webhookSubscribed: true, lastError: null, updatedAt: new Date() }).where(and(eq(metaLeadPages.ownerOpenId, ownerOpenId), eq(metaLeadPages.pageId, page.id)));
       webhookSubscribed = true;
     } catch (error) {
@@ -348,7 +379,11 @@ async function persistConnections(ownerOpenId: string, userToken: string) {
     }
     let forms = 0;
     try { forms = await syncPageForms(ownerOpenId, page.id, accessToken); }
-    catch (error) { console.warn("[Meta Leads] Falha ao sincronizar formulários de uma Página:", safeError(error)); }
+    catch (error) {
+      const warning = `Formulários da Página ${page.name ?? page.id}: ${safeError(error)}`;
+      if (warnings.length < 6) warnings.push(warning);
+      console.warn("[Meta Leads] Falha ao sincronizar formulários de uma Página:", safeError(error));
+    }
     return { forms, webhookSubscribed, pageError };
   });
   const summary = {
@@ -361,15 +396,19 @@ async function persistConnections(ownerOpenId: string, userToken: string) {
     webhooksActive: pageSetup.filter(result => result.webhookSubscribed).length,
   };
   console.info(`[Meta Leads] OAuth asset sync: accounts=${summary.accountsSaved}/${summary.accounts}, pages=${summary.pagesSaved}/${summary.pages}, webhooks=${summary.webhooksActive}, forms=${summary.forms}`);
-  return summary;
+  return { ...summary, warnings: warnings.slice(0, 4) };
 }
 
-function safeError(error: unknown) { return error instanceof Error ? error.message.slice(0, 500) : "Falha inesperada na integração Meta."; }
+function safeError(error: unknown) {
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "Falha inesperada na integração Meta.";
+  return message.replace(/(access_token|appsecret_proof|client_secret)=([^&\s]+)/gi, "$1=[redigido]").replace(/\b(EAA[A-Za-z0-9_-]{20,})\b/g, "[token redigido]").slice(0, 500);
+}
 
 async function syncPageForms(ownerOpenId: string, pageId: string, token: string) {
   const db = await getDb();
   if (!db) throw new Error("Banco de dados indisponível.");
-  const forms = await listGraphPages<MetaLeadForm>(`${encodeURIComponent(pageId)}/leadgen_forms`, { fields: "id,name,status,questions", limit: "100" }, token);
+  const { appSecret } = await getAppCredentials();
+  const forms = await listGraphPages<MetaLeadForm>(`${encodeURIComponent(pageId)}/leadgen_forms`, { fields: "id,name,status,questions", limit: "100" }, token, appSecret);
   for (const form of forms) {
     await db.insert(metaLeadForms).values({ ownerOpenId, pageId, formId: form.id, name: form.name ?? form.id, status: form.status ?? null, fields: JSON.stringify(form.questions ?? []), updatedAt: new Date() }).onDuplicateKeyUpdate({ set: { name: form.name ?? form.id, status: form.status ?? null, fields: JSON.stringify(form.questions ?? []), updatedAt: new Date() } });
   }
@@ -384,7 +423,8 @@ async function syncFormLeads(ownerOpenId: string, formId: string) {
   const [page] = await db.select().from(metaLeadPages).where(and(eq(metaLeadPages.ownerOpenId, ownerOpenId), eq(metaLeadPages.pageId, form.pageId))).limit(1);
   if (!page) throw new Error("Página desconectada.");
   const token = decrypt(page.encryptedAccessToken);
-  const leads = await listGraphPages<MetaLeadPayload>(`${encodeURIComponent(formId)}/leads`, { fields: "id,created_time,form_id,ad_id,adgroup_id,field_data", limit: "100" }, token);
+  const { appSecret } = await getAppCredentials();
+  const leads = await listGraphPages<MetaLeadPayload>(`${encodeURIComponent(formId)}/leads`, { fields: "id,created_time,form_id,ad_id,adgroup_id,field_data", limit: "100" }, token, appSecret);
   let inserted = 0;
   for (const lead of leads) inserted += Number(await saveLead(ownerOpenId, page.pageId, lead));
   await db.update(metaLeadForms).set({ lastSyncedAt: new Date(), updatedAt: new Date() }).where(and(eq(metaLeadForms.ownerOpenId, ownerOpenId), eq(metaLeadForms.formId, formId)));
@@ -395,7 +435,7 @@ export async function syncLeadForm(ownerOpenId: string, formId: string) {
   return syncFormLeads(ownerOpenId, formId);
 }
 
-async function saveLead(ownerOpenId: string, pageId: string, lead: MetaLeadPayload) {
+export async function saveLead(ownerOpenId: string, pageId: string, lead: MetaLeadPayload) {
   const db = await getDb();
   if (!db) throw new Error("Banco de dados indisponível.");
   const leadId = String(lead.id);
@@ -403,14 +443,16 @@ async function saveLead(ownerOpenId: string, pageId: string, lead: MetaLeadPaylo
   const createdAt = lead.created_time ? new Date(lead.created_time) : new Date();
   const validDate = Number.isNaN(createdAt.getTime()) ? new Date() : createdAt;
   const fields = JSON.stringify(lead.field_data ?? []);
+  const contactKey = leadContactKey(lead.field_data ?? []);
+  const formId = String(lead.form_id ?? "");
   if (!found.length) {
-    await db.insert(metaLeads).values({ ownerOpenId, metaLeadId: leadId, pageId, formId: String(lead.form_id ?? ""), adId: lead.ad_id ?? null, adgroupId: lead.adgroup_id ?? null, encryptedFieldData: encrypt(fields), metaCreatedAt: validDate, status: "new", receivedAt: new Date() }).onDuplicateKeyUpdate({ set: { encryptedFieldData: encrypt(fields), updatedAt: new Date() } });
-    const [row] = await db.select({ id: metaLeads.id }).from(metaLeads).where(and(eq(metaLeads.ownerOpenId, ownerOpenId), eq(metaLeads.metaLeadId, leadId))).limit(1);
-    if (row) await db.insert(metaLeadEvents).values({ ownerOpenId, leadId: row.id, eventType: "received", details: "Lead recebido da Meta", createdAt: validDate });
-    return true;
+    await db.insert(metaLeads).values({ ownerOpenId, metaLeadId: leadId, pageId, formId, adId: lead.ad_id ?? null, adgroupId: lead.adgroup_id ?? null, encryptedFieldData: encrypt(fields), contactKey, metaCreatedAt: validDate, status: "new", receivedAt: new Date() }).onDuplicateKeyUpdate({ set: { encryptedFieldData: encrypt(fields), contactKey, updatedAt: new Date() } });
+  } else {
+    await db.update(metaLeads).set({ encryptedFieldData: encrypt(fields), contactKey, updatedAt: new Date() }).where(and(eq(metaLeads.ownerOpenId, ownerOpenId), eq(metaLeads.metaLeadId, leadId)));
   }
-  await db.update(metaLeads).set({ encryptedFieldData: encrypt(fields), updatedAt: new Date() }).where(and(eq(metaLeads.ownerOpenId, ownerOpenId), eq(metaLeads.metaLeadId, leadId)));
-  return false;
+  const [row] = await db.select({ id: metaLeads.id }).from(metaLeads).where(and(eq(metaLeads.ownerOpenId, ownerOpenId), eq(metaLeads.metaLeadId, leadId))).limit(1);
+  if (row) await db.insert(metaLeadEvents).values({ ownerOpenId, leadId: row.id, eventType: "received", details: `Nova submissão recebida · formulário ${formId || "não informado"}`, sourceMetaLeadId: leadId, createdAt: validDate }).onDuplicateKeyUpdate({ set: { leadId: row.id } });
+  return !found.length;
 }
 
 async function fetchAndStoreWebhookLead(pageId: string, leadId: string, details: { formId?: string; adId?: string; adgroupId?: string; createdTime?: number }) {
@@ -421,27 +463,91 @@ async function fetchAndStoreWebhookLead(pageId: string, leadId: string, details:
   const { appSecret } = await getAppCredentials();
   for (const page of pages) {
     const token = decrypt(page.encryptedAccessToken);
-    const proof = appSecretProof(token, appSecret);
-    const data = await graphGet<MetaLeadPayload>(encodeURIComponent(leadId), { fields: "id,created_time,form_id,ad_id,adgroup_id,field_data", appsecret_proof: proof }, token);
+    const data = await graphGet<MetaLeadPayload>(encodeURIComponent(leadId), { fields: "id,created_time,form_id,ad_id,adgroup_id,field_data" }, token, appSecret);
     await saveLead(page.ownerOpenId, page.pageId, { ...data, form_id: data.form_id ?? details.formId, ad_id: data.ad_id ?? details.adId, adgroup_id: data.adgroup_id ?? details.adgroupId, created_time: data.created_time ?? (details.createdTime ? new Date(details.createdTime * 1000).toISOString() : undefined) });
   }
 }
 
-export async function handleMetaLeadWebhook(payload: unknown) {
+type MetaLeadWebhookEvent = { pageId: string; leadId: string; formId?: string; adId?: string; adgroupId?: string; createdTime?: number };
+
+export function extractMetaLeadWebhookEvents(payload: unknown): MetaLeadWebhookEvent[] {
   const body = payload as { object?: string; entry?: Array<{ id?: string; changes?: Array<{ field?: string; value?: { leadgen_id?: string | number; page_id?: string | number; form_id?: string | number; ad_id?: string | number; adgroup_id?: string | number; created_time?: number } }> }> };
-  if (body?.object !== "page") return { received: false };
-  const tasks: Promise<void>[] = [];
+  if (body?.object !== "page") return [];
+  const events = new Map<string, MetaLeadWebhookEvent>();
   for (const entry of body.entry ?? []) {
     for (const change of entry.changes ?? []) {
       const value = change.value;
       if (change.field !== "leadgen" || !value?.leadgen_id) continue;
       const pageId = String(value.page_id ?? entry.id ?? "");
       if (!pageId) continue;
-      tasks.push(fetchAndStoreWebhookLead(pageId, String(value.leadgen_id), { formId: value.form_id ? String(value.form_id) : undefined, adId: value.ad_id ? String(value.ad_id) : undefined, adgroupId: value.adgroup_id ? String(value.adgroup_id) : undefined, createdTime: value.created_time }));
+      const leadId = String(value.leadgen_id);
+      const key = `${pageId}:${leadId}`;
+      events.set(key, { pageId, leadId, formId: value.form_id ? String(value.form_id) : undefined, adId: value.ad_id ? String(value.ad_id) : undefined, adgroupId: value.adgroup_id ? String(value.adgroup_id) : undefined, createdTime: value.created_time });
     }
   }
-  await Promise.all(tasks);
-  return { received: true, processed: tasks.length };
+  return Array.from(events.values());
+}
+
+export async function handleMetaLeadWebhook(payload: unknown) {
+  const events = extractMetaLeadWebhookEvents(payload);
+  if (!events.length) return { received: true, queued: 0 };
+  const db = await getDb();
+  if (!db) throw new Error("Banco de dados indisponível para enfileirar o Webhook.");
+  const pageIds = Array.from(new Set(events.map(event => event.pageId)));
+  const connectedPages = await db.select({ pageId: metaLeadPages.pageId }).from(metaLeadPages).where(inArray(metaLeadPages.pageId, pageIds));
+  const knownPages = new Set(connectedPages.map(page => page.pageId));
+  const accepted = events.filter(event => knownPages.has(event.pageId));
+  await Promise.all(accepted.map(event => db.insert(metaLeadWebhookJobs).values({ pageId: event.pageId, metaLeadId: event.leadId, formId: event.formId ?? null, adId: event.adId ?? null, adgroupId: event.adgroupId ?? null, createdTime: event.createdTime ?? null }).onDuplicateKeyUpdate({ set: { metaLeadId: sql`${metaLeadWebhookJobs.metaLeadId}` } })));
+  return { received: true, queued: accepted.length };
+}
+
+let webhookWorkerTimer: ReturnType<typeof setInterval> | undefined;
+let webhookWorkerRunning = false;
+
+async function claimWebhookJobs() {
+  const db = await getDb();
+  if (!db) return [];
+  const now = new Date();
+  const leaseUntil = new Date(now.getTime() + 120_000);
+  return db.transaction(async tx => {
+    const due = await tx.select().from(metaLeadWebhookJobs).where(and(isNull(metaLeadWebhookJobs.processedAt), lte(metaLeadWebhookJobs.nextAttemptAt, now))).orderBy(asc(metaLeadWebhookJobs.nextAttemptAt)).limit(10).for("update");
+    if (!due.length) return [];
+    await tx.update(metaLeadWebhookJobs).set({ attempts: sql`${metaLeadWebhookJobs.attempts} + 1`, nextAttemptAt: leaseUntil }).where(inArray(metaLeadWebhookJobs.id, due.map(job => job.id)));
+    return due.map(job => ({ ...job, attempts: job.attempts + 1 }));
+  });
+}
+
+async function processWebhookJob(job: Awaited<ReturnType<typeof claimWebhookJobs>>[number]) {
+  const db = await getDb();
+  if (!db) return;
+  try {
+    await fetchAndStoreWebhookLead(job.pageId, job.metaLeadId, { formId: job.formId ?? undefined, adId: job.adId ?? undefined, adgroupId: job.adgroupId ?? undefined, createdTime: job.createdTime ?? undefined });
+    await db.update(metaLeadWebhookJobs).set({ processedAt: new Date(), lastError: null, updatedAt: new Date() }).where(eq(metaLeadWebhookJobs.id, job.id));
+  } catch (error) {
+    const delayMs = Math.min(5_000 * (2 ** Math.min(job.attempts - 1, 10)), 3_600_000);
+    await db.update(metaLeadWebhookJobs).set({ nextAttemptAt: new Date(Date.now() + delayMs), lastError: safeError(error), updatedAt: new Date() }).where(eq(metaLeadWebhookJobs.id, job.id));
+    console.warn(`[Meta Leads] Falha no job ${job.id}; nova tentativa em ${Math.round(delayMs / 1000)}s:`, safeError(error));
+  }
+}
+
+async function runMetaLeadWebhookWorker() {
+  if (webhookWorkerRunning) return;
+  webhookWorkerRunning = true;
+  try {
+    const jobs = await claimWebhookJobs();
+    await Promise.all(jobs.map(processWebhookJob));
+  } catch (error) {
+    console.error("[Meta Leads] Worker de Webhooks indisponível:", safeError(error));
+  } finally {
+    webhookWorkerRunning = false;
+  }
+}
+
+function startMetaLeadWebhookWorker() {
+  if (webhookWorkerTimer) return;
+  webhookWorkerTimer = setInterval(() => { void runMetaLeadWebhookWorker(); }, 5_000);
+  webhookWorkerTimer.unref?.();
+  void runMetaLeadWebhookWorker();
 }
 
 export async function getLeadWebhookVerificationToken() {
@@ -485,7 +591,11 @@ export async function disconnectLeadPage(ownerOpenId: string, pageId: string) {
   if (!db) throw new Error("Banco de dados indisponível.");
   const [page] = await db.select().from(metaLeadPages).where(and(eq(metaLeadPages.ownerOpenId, ownerOpenId), eq(metaLeadPages.pageId, pageId))).limit(1);
   if (!page) return { success: true };
-  try { await graphWrite(`${encodeURIComponent(pageId)}/subscribed_apps`, {}, decrypt(page.encryptedAccessToken), "DELETE"); } catch (error) { console.warn("[Meta Leads] Desinscrição da página não confirmada:", safeError(error)); }
+  try {
+    const accessToken = decrypt(page.encryptedAccessToken);
+    const { appSecret } = await getAppCredentials();
+    await graphWrite(`${encodeURIComponent(pageId)}/subscribed_apps`, {}, accessToken, "DELETE", appSecret);
+  } catch (error) { console.warn("[Meta Leads] Desinscrição da página não confirmada:", safeError(error)); }
   const forms = await db.select({ formId: metaLeadForms.formId }).from(metaLeadForms).where(and(eq(metaLeadForms.ownerOpenId, ownerOpenId), eq(metaLeadForms.pageId, pageId)));
   await db.delete(metaLeadPages).where(and(eq(metaLeadPages.ownerOpenId, ownerOpenId), eq(metaLeadPages.pageId, pageId)));
   await db.delete(metaLeadForms).where(and(eq(metaLeadForms.ownerOpenId, ownerOpenId), eq(metaLeadForms.pageId, pageId)));
@@ -532,7 +642,11 @@ async function getLeadRecordDetails(ownerOpenId: string, row: typeof metaLeads.$
   const db = await getDb();
   if (!db) throw new Error("Banco de dados indisponível.");
   const [events, mappings, customFields] = await Promise.all([
-    db.select().from(metaLeadEvents).where(and(eq(metaLeadEvents.ownerOpenId, ownerOpenId), eq(metaLeadEvents.leadId, row.id))).orderBy(desc(metaLeadEvents.createdAt)),
+    (async () => {
+      let leadIds = [row.id];
+      if (row.contactKey) leadIds = (await db.select({ id: metaLeads.id }).from(metaLeads).where(and(eq(metaLeads.ownerOpenId, ownerOpenId), eq(metaLeads.contactKey, row.contactKey)))).map(item => item.id);
+      return db.select().from(metaLeadEvents).where(and(eq(metaLeadEvents.ownerOpenId, ownerOpenId), inArray(metaLeadEvents.leadId, leadIds))).orderBy(desc(metaLeadEvents.createdAt));
+    })(),
     db.select().from(metaLeadFieldMappings).where(and(eq(metaLeadFieldMappings.ownerOpenId, ownerOpenId), eq(metaLeadFieldMappings.formId, row.formId))),
     db.select().from(metaLeadCustomFields).where(eq(metaLeadCustomFields.ownerOpenId, ownerOpenId)),
   ]);
@@ -599,7 +713,14 @@ export async function getWebhookEndpointInfo(req: Request) {
 }
 
 export function registerMetaLeadsRoutes(app: Express) {
+  startMetaLeadWebhookWorker();
   app.get("/api/meta-leads/oauth/callback", async (req: Request, res: Response) => {
+    const metaError = typeof req.query.error_description === "string" ? req.query.error_description : typeof req.query.error === "string" ? req.query.error : "";
+    if (metaError) {
+      const query = new URLSearchParams({ meta_leads: "error", message: safeError(metaError) });
+      res.redirect(302, `/?${query.toString()}#meta-leads`);
+      return;
+    }
     const code = typeof req.query.code === "string" ? req.query.code : "";
     const state = typeof req.query.state === "string" ? req.query.state : "";
     if (!code || !state) { res.redirect(302, "/?meta_leads=cancelled#meta-leads"); return; }
@@ -611,12 +732,18 @@ export function registerMetaLeadsRoutes(app: Express) {
       if (!stored || stored.expiresAt.getTime() < Date.now()) { res.status(403).send("OAuth expirado ou inválido. Volte ao painel e conecte a Página novamente."); return; }
       await db.delete(metaLeadStates).where(eq(metaLeadStates.stateHash, stateHash));
       const userToken = await exchangeCode(code, stored.redirectUri);
+      const credentials = await getAppCredentials();
+      const tokenDiagnostic = await inspectMetaToken(userToken, credentials.appId, credentials.appSecret);
       const result = await persistConnections(stored.ownerOpenId, userToken);
       const query = new URLSearchParams({ meta_leads: "connected", pages: String(result.pages), savedPages: String(result.pagesSaved), failedPages: String(result.pagesFailed), accounts: String(result.accounts), savedAccounts: String(result.accountsSaved), forms: String(result.forms), webhooks: String(result.webhooksActive) });
+      if (tokenDiagnostic.missingScopes.length) query.set("missingScopes", tokenDiagnostic.missingScopes.join(","));
+      if (result.warnings.length) query.set("diagnostics", result.warnings.join(" · ").slice(0, 700));
       res.redirect(302, `/?${query.toString()}#meta-leads`);
     } catch (error) {
-      console.error("[Meta Leads] OAuth callback failed:", safeError(error));
-      res.redirect(302, "/?meta_leads=error#meta-leads");
+      const message = safeError(error);
+      console.error("[Meta Leads] OAuth callback failed:", message);
+      const query = new URLSearchParams({ meta_leads: "error", message });
+      res.redirect(302, `/?${query.toString()}#meta-leads`);
     }
   });
 
@@ -638,8 +765,8 @@ export function registerMetaLeadsRoutes(app: Express) {
     const signature = req.header("x-hub-signature-256");
     if (!verifyMetaWebhookSignature(rawBody, signature, secret)) { res.sendStatus(401); return; }
     try {
-      await handleMetaLeadWebhook(req.body);
-      res.status(200).json({ received: true });
+      const result = await handleMetaLeadWebhook(req.body);
+      res.status(200).json(result);
     } catch (error) {
       console.error("[Meta Leads] Webhook delivery failed:", safeError(error));
       res.sendStatus(500);

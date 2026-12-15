@@ -1,4 +1,4 @@
-import { boolean, int, mysqlEnum, mysqlTable, text, timestamp, uniqueIndex, varchar } from "drizzle-orm/mysql-core";
+import { boolean, index, int, mysqlEnum, mysqlTable, text, timestamp, uniqueIndex, varchar } from "drizzle-orm/mysql-core";
 
 export const users = mysqlTable("users", {
   id: int("id").autoincrement().primaryKey(),
@@ -95,6 +95,7 @@ export const metaLeads = mysqlTable("meta_leads", {
   adId: varchar("adId", { length: 64 }),
   adgroupId: varchar("adgroupId", { length: 64 }),
   encryptedFieldData: text("encryptedFieldData").notNull(),
+  contactKey: varchar("contactKey", { length: 64 }),
   metaCreatedAt: timestamp("metaCreatedAt").notNull(),
   receivedAt: timestamp("receivedAt").defaultNow().notNull(),
   status: mysqlEnum("status", ["new", "contacted", "qualified", "converted", "lost"]).default("new").notNull(),
@@ -108,8 +109,9 @@ export const metaLeadEvents = mysqlTable("meta_lead_events", {
   leadId: int("leadId").notNull(),
   eventType: mysqlEnum("eventType", ["received", "opened", "status_changed", "conversion"]).notNull(),
   details: text("details"),
+  sourceMetaLeadId: varchar("sourceMetaLeadId", { length: 128 }),
   createdAt: timestamp("createdAt").defaultNow().notNull(),
-});
+}, table => [uniqueIndex("meta_lead_events_owner_source_unique").on(table.ownerOpenId, table.sourceMetaLeadId), index("meta_lead_events_owner_lead_idx").on(table.ownerOpenId, table.leadId)]);
 
 export const metaLeadCustomFields = mysqlTable("meta_lead_custom_fields", {
   id: int("id").autoincrement().primaryKey(),
@@ -135,6 +137,25 @@ export const metaLeadSettings = mysqlTable("meta_lead_settings", {
   encryptedVerifyToken: text("encryptedVerifyToken"),
   updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
 });
+
+export const metaLeadWebhookJobs = mysqlTable("meta_lead_webhook_jobs", {
+  id: int("id").autoincrement().primaryKey(),
+  pageId: varchar("pageId", { length: 64 }).notNull(),
+  metaLeadId: varchar("metaLeadId", { length: 128 }).notNull(),
+  formId: varchar("formId", { length: 64 }),
+  adId: varchar("adId", { length: 64 }),
+  adgroupId: varchar("adgroupId", { length: 64 }),
+  createdTime: int("createdTime"),
+  attempts: int("attempts").default(0).notNull(),
+  nextAttemptAt: timestamp("nextAttemptAt").defaultNow().notNull(),
+  processedAt: timestamp("processedAt"),
+  lastError: varchar("lastError", { length: 500 }),
+  createdAt: timestamp("createdAt").defaultNow().notNull(),
+  updatedAt: timestamp("updatedAt").defaultNow().onUpdateNow().notNull(),
+}, table => [
+  uniqueIndex("meta_lead_webhook_page_lead_unique").on(table.pageId, table.metaLeadId),
+  index("meta_lead_webhook_pending_idx").on(table.processedAt, table.nextAttemptAt),
+]);
 
 export type User = typeof users.$inferSelect;
 export type InsertUser = typeof users.$inferInsert;
